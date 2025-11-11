@@ -1,6 +1,13 @@
 # Use Node.js 22 LTS as base image
 FROM node:22-slim
 
+# Install build dependencies for native modules like bcrypt
+RUN apt-get update && apt-get install -y \
+    python3 \
+    make \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
 # Set working directory
 WORKDIR /app
 

@@ -6,6 +6,10 @@ import { ApolloServer } from '@apollo/server'
 import { startStandaloneServer } from '@apollo/server/standalone'
 import { MongoClient, ObjectId } from 'mongodb'
 import cors from 'cors'
+import bcrypt from 'bcrypt'
+import  { auth as auth0 } from 'express-openid-connect';
+import dotenv from 'dotenv';
+dotenv.config();
 
 // ------ App Initialization ------
 const app = express();
@@ -21,6 +25,16 @@ let usersCollection;
 // ------ File Initialization
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
+
+// --------- AUTH0 Configuration ----------
+const auth0config = {
+  authRequired: process.env.AUTH_REQUIRED,
+  auth0Logout: process.env.AUTH0_LOGOUT,
+  secret: process.env.SECRET,
+  baseURL: process.env.BASE_URL,
+  clientID: process.env.CLIENT_ID,
+  issuerBaseURL: process.env.ISSUER_BASE_URL,
+};
 
 // ------ GraphQL Schema ------
 const typeDefs = `
@@ -42,6 +56,7 @@ const typeDefs = `
 
   type Mutation {
     login(username: String!, password: String!): AuthPayload!
+    createUser(username: String!, password: String!): User!
   }
 `
 
@@ -103,7 +118,8 @@ const resolvers = {
         throw new Error('User not found')
       }
       
-      if (user.password !== password) {
+      const isValidPassword = await bcrypt.compare(password, user.password)
+      if (!isValidPassword) {
         throw new Error('Invalid password')
       }
 
@@ -115,6 +131,27 @@ const resolvers = {
         token,
         user: { id: user._id.toString(), username: user.username }
       }
+    },
+    createUser: async (parent, { username, password }) => {
+      // Check if user already exists
+      const existingUser = await usersCollection.findOne({ username })
+      if (existingUser) {
+        throw new Error('Username already exists')
+      }
+
+      // Hash the password
+      const hashedPassword = await bcrypt.hash(password, 10)
+
+      // Create the user
+      const result = await usersCollection.insertOne({
+        username,
+        password: hashedPassword
+      })
+
+      return {
+        id: result.insertedId.toString(),
+        username
+      }
     }
   }
 }
@@ -123,6 +160,7 @@ const resolvers = {
 // --- global middleware ---
 app.use(json())
 app.use(urlencoded())
+app.use(auth0(auth0config))
 // --- custom middleware ---
 const auth = (req, res, next) => {
   const authHeader = req.headers["authorization"]
@@ -139,6 +177,12 @@ const auth = (req, res, next) => {
   } catch (err) {
     return res.status(401).json({ error: "Invalid or expired token" })
   }
+}
+
+// --- custom auth0 middleware ---
+const auth0Check = (req, res, next) => {
+  if (req.oidc.isAuthenticated()) next()
+  return res.status(401).json({ errors: "Invalid User - Auth0" })
 }
 
 // ------ Supporting Code ------
@@ -162,7 +206,9 @@ app.post("/login", async (req, res) => {
     return res.status(401).json({ error: "User not found" })
   }
 
-  if (user.password !== credentials.password) {
+  const hashedPassword = await bcrypt.hash(password, 10)
+  const isValidPassword = await bcrypt.compare(credentials.password, hashedPassword)
+  if (!isValidPassword) {
     return res.status(401).json({ error: "Invalid password" })
   }
 
@@ -172,6 +218,40 @@ app.post("/login", async (req, res) => {
 
   res.json({ token })
 })
+
+app.post("/createUser", async (req, res) => {
+  const { username, password } = req.body
+
+  if (!username || !password) {
+    return res.status(400).json({ error: "Username and password are required" })
+  }
+
+  // Check if user already exists
+  const existingUser = await usersCollection.findOne({ username })
+  if (existingUser) {
+    return res.status(409).json({ error: "Username already exists" })
+  }
+
+  // Hash the password
+  const hashedPassword = await bcrypt.hash(password, 10)
+
+  // Create the user
+  const result = await usersCollection.insertOne({
+    username,
+    password: hashedPassword
+  })
+
+  res.status(201).json({
+    id: result.insertedId.toString(),
+    username
+  })
+})
+
+// --------- Auth0 Routes ---------
+// req.isAuthenticated is provided from the auth router
+app.get('/auth0login', auth0Check, (req, res) => {
+  res.status(201).json({ message: "Authenticated" })
+});
 
 // ---------> Protected Routes
 app.get("/howdy", auth, (req, res) => {
@@ -183,6 +263,7 @@ app.get("/howdy", auth, (req, res) => {
 const apolloServer = new ApolloServer({
   typeDefs,
   resolvers,
+  introspection: true,
 })
 
 // ------ Server Generation ------
